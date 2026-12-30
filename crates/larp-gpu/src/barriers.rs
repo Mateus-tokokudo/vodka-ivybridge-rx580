@@ -82,7 +82,10 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER,
     ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -308,6 +311,158 @@ pub(crate) fn state_layout(state: u32) -> u32 {
     }
 }
 
+
+/// Legacy-barrier fallback for GPUs without D3D12 enhanced barriers
+/// (Polaris/RX 580: FL 12_0, no `D3D12_OPTIONS12.EnhancedBarriersSupported`).
+/// Set by `crate::host::checked_device` when the host device lacks enhanced
+/// barriers, or forced with `LARP_LEGACY_BARRIERS=1`. In this mode every
+/// barrier the layer would record through `ID3D12GraphicsCommandList7::Barrier`
+/// is translated in [`record`] to legacy `ResourceBarrier`s: texture layout
+/// changes become state transitions, global/buffer orderings become UAV
+/// barriers (a null-resource UAV barrier orders all UAV accesses, which is
+/// stronger than the enhanced global barrier it stands for). What is lost:
+/// fine-grained sync scopes (a transition/UAV barrier waits for more, never
+/// less), split barriers (recorded whole), and layouts with no legacy state
+/// (mapped to the nearest state by [`layout_state`]). Correctness is kept by
+/// over-synchronizing; performance is not the enhanced path's.
+static LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_legacy(on: bool) {
+    LEGACY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn legacy() -> bool {
+    LEGACY.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("LARP_LEGACY_BARRIERS").is_some_and(|v| v == "1")
+}
+
+/// The legacy resource state nearest a `D3D12_BARRIER_LAYOUT`, for the
+/// legacy fallback: the inverse of [`state_layout`] where one exists.
+/// UNDEFINED and DISPLAYED become COMMON (a transition out of COMMON is
+/// always legal; contents may be discarded, as UNDEFINED already allows).
+/// Direct-queue read layouts become GENERIC_READ. Unknown layouts become
+/// COMMON rather than an invalid state.
+pub(crate) fn layout_state(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_RENDER_TARGET => 0x4,
+        LAYOUT_UNORDERED_ACCESS => 0x8,
+        LAYOUT_DEPTH_STENCIL_WRITE => 0x10,
+        LAYOUT_DEPTH_STENCIL_READ => 0x20,
+        // All read layouts canonicalize to one state, or the stateless
+        // entry-by-entry translation diverges from the declared
+        // StateBefore of the next entry.
+        LAYOUT_SHADER_RESOURCE => 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800,
+        LAYOUT_COPY_DEST => 0x400,
+        LAYOUT_COPY_SOURCE => 0x800,
+        LAYOUT_RESOLVE_DEST => 0x1000,
+        LAYOUT_RESOLVE_SOURCE => 0x2000,
+        LAYOUT_SHADING_RATE_SOURCE => 0x100_0000,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+            // GENERIC_READ without the states a compute list refuses is
+            // handled by the caller; here the full read set.
+            0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800
+        }
+        _ => 0,
+    }
+}
+
+/// One legacy barrier standing for a global barrier: a null-resource UAV
+/// barrier, which orders every UAV access before it against every access
+/// after it. Stronger than any enhanced global barrier.
+fn legacy_global() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: None }),
+        },
+    }
+}
+
+/// The legacy barriers standing for one texture barrier: state transitions
+/// when the layout changes state (one per subresource of a range, expanded
+/// through the resource's own description), a UAV barrier on the resource
+/// when it stays in a writing state/access (the ordering enhanced barriers
+/// would give), and nothing for a read-to-read entry in the same state.
+fn legacy_texture(t: &Texture) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let before = layout_state(t.layout[0]);
+    let after = layout_state(t.layout[1]);
+    // SAFETY: `t.resource` is borrowed from the caller, who holds the
+    // texture until the list is submitted; barriers never release it.
+    let resource: Option<ID3D12Resource> = unsafe { std::mem::transmute_copy(&t.resource) };
+    let uav = |resource: Option<ID3D12Resource>| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: resource }),
+        },
+    };
+    if before == after {
+        const WRITE: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_DEPTH_STENCIL_WRITE | ACCESS_COPY_DEST;
+        if after == 0x8 || t.access[0] & WRITE != 0 {
+            return vec![uav(resource)];
+        }
+        return Vec::new();
+    }
+    let transition = |sub: u32| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed, as above.
+                pResource: unsafe { std::mem::transmute_copy(&resource) },
+                Subresource: sub,
+                StateBefore: D3D12_RESOURCE_STATES(before as i32),
+                StateAfter: D3D12_RESOURCE_STATES(after as i32),
+            }),
+        },
+    };
+    if t.sub[1] == 0 {
+        // Whole texture (u32::MAX) or one flattened subresource.
+        return vec![transition(t.sub[0])];
+    }
+    // A range: expand through the texture's shape. Without it, fall back
+    // to every subresource (over-transition; see module notes).
+    let Some(res) = &resource else {
+        return vec![transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)];
+    };
+    // SAFETY: a live resource borrowed from the caller.
+    let desc = unsafe { res.GetDesc() };
+    let mips = desc.MipLevels.max(1) as u32;
+    let slices = desc.DepthOrArraySize.max(1) as u32;
+    let planes = if desc.Format.0 == 0 { 1 } else { 1 };
+    let mut out = Vec::new();
+    for plane in t.sub[4]..t.sub[4].saturating_add(t.sub[5].max(1)) {
+        for slice in t.sub[2]..t.sub[2].saturating_add(t.sub[3].max(1)) {
+            for mip in t.sub[0]..t.sub[0].saturating_add(t.sub[1].max(1)) {
+                if mip < mips && slice < slices && plane < planes.max(1) {
+                    out.push(transition(plane * mips * slices + slice * mips + mip));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+    }
+    out
+}
+
+/// [`record`] in legacy mode: globals and textures as `ResourceBarrier`s on
+/// the base list. One null-resource UAV barrier stands for any number of
+/// globals in the same call.
+fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(textures.len() + 1);
+    if !globals.is_empty() {
+        barriers.push(legacy_global());
+    }
+    barriers.extend(textures.iter().flat_map(legacy_texture));
+    if !barriers.is_empty() {
+        // SAFETY: an open list; the barriers borrow textures the caller
+        // holds until submission, and outlive the call.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+}
+
 /// Whether a texture in host layout `layout` may be used with `access`
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
@@ -464,6 +619,10 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
+        return;
+    }
+    if legacy() {
+        record_legacy(list, &[], barriers);
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
@@ -1292,6 +1451,23 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&barrier as *const Buffer).cast() },
     };
+    if legacy() {
+        // The clamp's write ordered before the indirect fetch: a UAV
+        // barrier on the destination buffer is the legacy spelling.
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: borrowed; the barrier never releases it.
+                    pResource: unsafe { std::mem::transmute_copy(dst) },
+                }),
+            },
+        };
+        // SAFETY: an open list; `dst` is borrowed from the caller.
+        unsafe { list.list.ResourceBarrier(&[uav]) };
+        return;
+    }
     // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
     // `barrier` outlives the call, and `dst` is borrowed from the caller.
     unsafe { list.list7.Barrier(&[group]) };
@@ -1437,6 +1613,13 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if legacy() {
+        // The base interface of the same list; `Barrier` is never called.
+        if let Ok(list) = list7.cast::<ID3D12GraphicsCommandList>() {
+            record_legacy(&list, globals, textures);
+        }
+        return;
+    }
     let on_compute = crate::queues::async_compute()
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -2501,5 +2684,30 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn legacy_layout_state_round_trip() {
+        // Every layout with a legacy state maps back to itself through
+        // state_layout (shader resource widens to the generic-read layout
+        // family, which is the documented nearest state).
+        for layout in [
+            LAYOUT_COMMON,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_RESOLVE_SOURCE,
+            LAYOUT_RESOLVE_DEST,
+        ] {
+            assert_eq!(state_layout(layout_state(layout)), layout, "layout {layout}");
+        }
+        assert_eq!(layout_state(LAYOUT_UNDEFINED), 0);
+        assert_eq!(layout_state(LAYOUT_DISPLAYED), 0);
+        assert_eq!(layout_state(999), 0);
+        assert_ne!(layout_state(LAYOUT_GENERIC_READ), 0);
+        assert_ne!(layout_state(LAYOUT_SHADER_RESOURCE), 0);
     }
 }

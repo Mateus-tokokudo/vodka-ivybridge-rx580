@@ -1986,10 +1986,23 @@ fn checked_device(
         let device = device.ok_or_else(windows::core::Error::empty)?;
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)?;
-        if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+        // Legacy fallback (Polaris/RX 580 and kin): no enhanced barriers
+        // and possibly no SM 6.6. The device is still accepted; barriers
+        // are translated to legacy ResourceBarriers (`crate::barriers`),
+        // textures are created in a legacy state, and pipelines needing
+        // SM 6.6-only features (dynamic resources, mesh shaders) are
+        // refused where they are made, as mesh pipelines already are.
+        let legacy = crate::barriers::legacy() || enhanced_barriers(&device).is_err();
+        if legacy {
+            crate::barriers::set_legacy(true);
+            tracing::warn!(
+                shader_model = sm.HighestShaderModel.0,
+                "host device without D3D12 enhanced barriers: legacy barrier fallback on \
+                 (RX 580/Polaris path; SM 6.6-only pipelines will be refused)"
+            );
+        } else if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
             return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "host device requires Shader Model 6.6"));
         }
-        enhanced_barriers(&device)?;
         let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
         let integrated = device
             .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32)
@@ -8772,7 +8785,12 @@ impl Host {
                     // the submit boundary synced those writes; in a coalesced
                     // batch, emit an explicit global enhanced barrier so
                     // subsequent lists in the same batch observe the copies.
-                    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+                    if crate::barriers::legacy() {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }]);
+                    } else if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
                         let global = D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_COPY,
                             SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -16386,6 +16404,46 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        if crate::barriers::legacy() {
+            // Legacy fallback: a committed unordered-access buffer in
+            // COMMON; translated UAV barriers order its accesses. Placed
+            // placement is not attempted (the alias pool is an enhanced-
+            // barrier-era optimization; committed always works).
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(1),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a plain buffer description; the out pointer is ours.
+            let made = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            return match made {
+                Ok(()) => buffer.inspect(|b| {
+                    crate::hostmem::committed(Pool::Copies, &heap, b);
+                    note_buffer("unordered access", b, size);
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, size, "legacy fallback: no GPU-owned title buffer");
+                    None
+                }
+            };
+        }
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
