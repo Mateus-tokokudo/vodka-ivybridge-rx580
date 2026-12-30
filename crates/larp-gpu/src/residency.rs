@@ -56,7 +56,8 @@ fn paging() -> std::sync::MutexGuard<'static, Paging> {
 /// publication. Older drivers keep the resident creation path.
 pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
     let paging = DEVICE.get_or_init(|| {
-        if !crate::perf_flags::async_resident() {
+        // Legacy fallback: synchronous residency, no Device3 paging queue.
+        if crate::barriers::legacy() || !crate::perf_flags::async_resident() {
             return None;
         }
         device

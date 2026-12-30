@@ -258,7 +258,14 @@ fn make_ready() -> Option<Ready> {
             size_of_val(&options) as u32,
         )
     };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    // Legacy fallback (Polaris): no ray tracing, no Device5.
+    let tier = if crate::barriers::legacy() {
+        0
+    } else if asked.is_ok() {
+        options.RaytracingTier.0
+    } else {
+        0
+    };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {

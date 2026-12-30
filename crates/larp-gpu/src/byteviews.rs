@@ -63,6 +63,11 @@ unsafe impl Sync for ByOffset {}
 
 /// Asked of the host device once, and said.
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
+    // Legacy fallback (Polaris): never ask for Device15 or call through
+    // its vtable; buffer views are made by element as before.
+    if crate::barriers::legacy() {
+        return None;
+    }
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
