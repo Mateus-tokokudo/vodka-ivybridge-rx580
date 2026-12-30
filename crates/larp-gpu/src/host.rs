@@ -2373,8 +2373,11 @@ fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// (`crate::barriers`): cast once when the list is made. `None` on the
+    /// legacy-barrier fallback (Polaris/RX 580), where no enhanced-barrier
+    /// interface may be assumed: barriers go through `list` as legacy
+    /// `ResourceBarrier`s (`crate::barriers::record_on`).
+    pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
     /// allocator (`LARP_ASYNC_COMPUTE=1`).
     pub(crate) compute: bool,
@@ -7434,6 +7437,10 @@ impl Host {
     /// (`crate::formatviews`); with the answer and whether the device has
     /// that interface. Asked once.
     pub(crate) fn format_casting(&self) -> (Option<&'static ID3D12Device10>, bool, bool) {
+        // Legacy fallback: no Device10 layout/castable creation at all.
+        if crate::barriers::legacy() {
+            return (None, false, false);
+        }
         static CASTING: OnceLock<(Option<ID3D12Device10>, bool, bool)> = OnceLock::new();
         let (device, relaxed, device10) = CASTING.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -7458,6 +7465,10 @@ impl Host {
     /// The host device as `ID3D12Device10`, whose creation calls take a
     /// texture's first layout (`crate::resource` `host_texture`).
     pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
+        // Legacy fallback: callers must take their legacy creation path.
+        if crate::barriers::legacy() {
+            return None;
+        }
         static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
@@ -7590,7 +7601,15 @@ impl Host {
         {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
-            let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            // Legacy fallback: do not require (or even ask for) the
+            // enhanced-barrier interface; a list that cannot be cast to
+            // it is still a perfectly good legacy list. On the enhanced
+            // path a failed cast is still an error, as before.
+            let list7 = if crate::barriers::legacy() {
+                None
+            } else {
+                Some(list.cast::<ID3D12GraphicsCommandList7>()?)
+            };
             Ok(HostList {
                 list,
                 list7,
@@ -7736,7 +7755,7 @@ impl Host {
             };
             // One mark for the entire appended sequence.
             crate::cardzones::own(title, name);
-            Self::record_prelude(&title.list, prelude, Some(&title.list7));
+            Self::record_prelude(&title.list, prelude, title.list7.as_ref());
             return false;
         }
         self.open_prelude(queue, prelude).close(number, lists);
@@ -7757,8 +7776,12 @@ impl Host {
         prelude: &mut Vec<PreludeWork<CardFill>>,
         title: Option<&ID3D12GraphicsCommandList7>,
     ) {
-        let standalone = (title.is_none() && prelude.iter().any(|work| !matches!(work, PreludeWork::Fills(_))))
-            .then(|| list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})"))));
+        // Legacy fallback: barriers are recorded on the base list, so no
+        // enhanced-barrier interface is asked for (or required) here.
+        let standalone = (title.is_none()
+            && !crate::barriers::legacy()
+            && prelude.iter().any(|work| !matches!(work, PreludeWork::Fills(_))))
+        .then(|| list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})"))));
         let list7 = title.or(standalone.as_ref());
         for work in prelude.drain(..) {
             if title.is_none() {
@@ -7770,11 +7793,10 @@ impl Host {
                 crate::cardzones::layer(list, false, name);
             }
             match work {
-                PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
+                PreludeWork::Sync => crate::barriers::sync_on_list(list, list7),
                 PreludeWork::TitleBarriers(batches) => {
-                    let list7 = list7.expect("barrier interface for title barriers");
                     for batch in batches {
-                        batch.record(list7);
+                        batch.record_on(list, list7);
                     }
                 }
                 PreludeWork::Fills(fills) => {
@@ -16495,6 +16517,29 @@ impl Host {
     /// [`Host::owned_title_buffer`]'s buffer reserved, its memory the tiles
     /// its caller maps (`crate::poolheap::map`) (larpcity/larp#5693).
     pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        if crate::barriers::legacy() {
+            // Legacy fallback: the base reserved-resource call in COMMON
+            // state, not Device10's layout-taking form. The caller maps
+            // its tiles (`crate::poolheap::map`) before any list uses it.
+            let desc = crate::poolheap::buffer_desc(size);
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a plain reserved buffer; the out pointer is ours.
+            let made = unsafe {
+                self.device.CreateReservedResource(
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            return match made {
+                Ok(()) => buffer,
+                Err(error) => {
+                    tracing::warn!(%error, size, "legacy fallback: no reserved GPU-owned title buffer");
+                    None
+                }
+            };
+        }
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = crate::poolheap::buffer_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;

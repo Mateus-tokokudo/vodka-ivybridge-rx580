@@ -605,6 +605,11 @@ unsafe fn no_op(count: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
 /// calls above are replaced where the table is, so the host still knows its
 /// lists by the table's address.
 pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
+    // Legacy fallback: the host table may not be a List7 table at all;
+    // do not patch entries past the base interface.
+    if crate::barriers::legacy() {
+        return;
+    }
     static INSTALL: Mutex<()> = Mutex::new(());
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };

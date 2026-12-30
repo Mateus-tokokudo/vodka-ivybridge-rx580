@@ -1480,7 +1480,11 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     }
     // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
     // `barrier` outlives the call, and `dst` is borrowed from the caller.
-    unsafe { list.list7.Barrier(&[group]) };
+    // (The legacy path returned above; without the interface there is
+    // nothing safe to call, so the wait is dropped rather than guessed.)
+    if let Some(list7) = &list.list7 {
+        unsafe { list7.Barrier(&[group]) };
+    }
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1501,7 +1505,27 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
-    record(&list.list7, &[wait.global()], &[]);
+    record_on(list, &[wait.global()], &[]);
+}
+
+/// [`record`] for a host list: on the legacy fallback the barriers are
+/// translated onto the base list and the enhanced-barrier interface is
+/// never touched (it may not exist, and its `Barrier` slot must not be
+/// called on a device without enhanced barriers).
+pub(crate) fn record_on(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    if legacy() {
+        record_legacy(&list.list, globals, textures);
+        return;
+    }
+    match &list.list7 {
+        Some(list7) => record(list7, globals, textures),
+        None => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!("barriers: a host list without the enhanced-barrier interface on the enhanced path; its barriers are dropped (said once)");
+            });
+        }
+    }
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1625,8 +1649,14 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     if legacy() {
         // The base interface of the same list; `Barrier` is never called.
-        if let Ok(list) = list7.cast::<ID3D12GraphicsCommandList>() {
-            record_legacy(&list, globals, textures);
+        match list7.cast::<ID3D12GraphicsCommandList>() {
+            Ok(list) => record_legacy(&list, globals, textures),
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = %e, "barriers: no base interface for legacy translation; barriers dropped (said once)");
+                });
+            }
         }
         return;
     }
@@ -1705,6 +1735,20 @@ impl Batch {
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         record(list, &self.globals, &self.textures);
     }
+
+    /// [`Batch::record`] on a base list, with its enhanced-barrier
+    /// interface where it has one: the legacy fallback translates.
+    pub(crate) fn record_on(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+    ) {
+        if legacy() {
+            record_legacy(list, &self.globals, &self.textures);
+        } else if let Some(list7) = list7 {
+            record(list7, &self.globals, &self.textures);
+        }
+    }
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -1761,7 +1805,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            record_on(list, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1806,7 +1850,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
-    record(&list.list7, &[FULL], &[]);
+    record_on(list, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1814,6 +1858,19 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// The title's wait for earlier work as [`sync_wait`] records it.
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
     record(list, &[FULL], &[]);
+}
+
+/// [`sync_on`] on a base list, with its enhanced-barrier interface where
+/// it has one: the legacy fallback translates to a legacy UAV barrier.
+pub(crate) fn sync_on_list(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+) {
+    if legacy() {
+        record_legacy(list, &[FULL], &[]);
+    } else if let Some(list7) = list7 {
+        record(list7, &[FULL], &[]);
+    }
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls

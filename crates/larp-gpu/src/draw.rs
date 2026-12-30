@@ -5946,7 +5946,12 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true);
+        // No mesh shaders on the host (Polaris/RX 580, legacy fallback):
+        // never record DispatchMesh, whose interface slot the driver may
+        // not implement. The dispatch is dropped, as a refused pipeline's
+        // draws already are.
+        let ran = crate::host::host().is_some_and(|h| h.mesh_shaders())
+            && self.prepare_for(list, false, true);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -5960,8 +5965,11 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
-            // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            // SAFETY: an open list with everything set, on a host with
+            // mesh shaders (checked above). List7 inherits DispatchMesh.
+            if let Some(list7) = &list.list7 {
+                unsafe { list7.DispatchMesh(x, 1, 1) };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8966,10 +8974,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
-        // The list's `ID3D12GraphicsCommandList7`, already held, has
-        // `OMSetDepthBounds` (from List1): no QueryInterface per call.
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { list.list7.OMSetDepthBounds(min, max) };
+        // `OMSetDepthBounds` is a List1 method: ask for that interface
+        // rather than assuming the enhanced-barrier List7 exists (on the
+        // legacy fallback it is never held).
+        if let Ok(list1) = list
+            .list
+            .cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList1>()
+        {
+            // SAFETY: an open list on a device that supports depth bounds.
+            unsafe { list1.OMSetDepthBounds(min, max) };
+        }
     }
 }
 

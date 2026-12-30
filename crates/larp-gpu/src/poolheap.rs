@@ -985,7 +985,8 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
-    if casts.is_empty() {
+    // Legacy fallback: no castable-format lists, so no Device12 query.
+    if casts.is_empty() || crate::barriers::legacy() {
         return None;
     }
     let device: ID3D12Device12 = host.device.cast().ok()?;
