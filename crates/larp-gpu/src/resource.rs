@@ -2306,6 +2306,42 @@ fn host_texture(
         }
         return Some((texture, Box::default()));
     };
+    if crate::barriers::legacy() {
+        // Legacy fallback (Polaris): no Device10 layout creation, no
+        // castable-format list, no alias-pool placement. A committed
+        // texture in the legacy state nearest the title's layout; the
+        // translated barriers (`crate::barriers::record_legacy`) move it
+        // from there. Format casts fall back to copies, as they do when
+        // the host refuses a castable texture.
+        // SAFETY: the description has the host layout (checked size, same
+        // fields); the clear value likewise.
+        let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+        let initial = D3D12_RESOURCE_STATES(
+            crate::host::legal_for(d.flags, crate::barriers::layout_state(state)) as i32,
+        );
+        let mut texture: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &plain,
+                initial,
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                &mut texture,
+            )
+        };
+        return match (made, texture) {
+            (Ok(()), Some(t)) => {
+                name(&t, false);
+                crate::host::note_texture(what, &t);
+                Some((t, Box::default()))
+            }
+            (made, _) => {
+                tracing::warn!(error = ?made.err(), desc = ?d, "legacy fallback: host texture creation refused");
+                None
+            }
+        };
+    }
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
