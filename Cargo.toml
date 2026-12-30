@@ -70,7 +70,9 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
-debug = "line-tables-only"
+# Full debug info so the packaged vodka.pdb maps crash offsets to
+# functions and lines (the legacy/Polaris bring-up needs it).
+debug = true
 # Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
 lto = "fat"
 

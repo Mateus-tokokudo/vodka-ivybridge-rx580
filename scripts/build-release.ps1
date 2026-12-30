@@ -320,7 +320,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'vodka.pdb', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -381,6 +381,11 @@ try {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
+    # Symbols beside the exe, when the build made them: crash offsets in
+    # launcher.log map to functions/lines with this PDB.
+    $pdb = [IO.Path]::ChangeExtension($exe, 'pdb')
+    $hasPdb = Test-Path -LiteralPath $pdb -PathType Leaf
+    if ($hasPdb) { Copy-Item -LiteralPath $pdb -Destination (Join-Path $payload 'vodka.pdb') }
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
@@ -395,7 +400,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + $(if ($hasPdb) { @('vodka.pdb') } else { @() }) + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {

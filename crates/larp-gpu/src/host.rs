@@ -7821,10 +7821,14 @@ impl Host {
                         } else {
                             D3D12_RESOURCE_STATE_GENERIC_READ
                         };
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        // Legacy fallback: no null-resource barrier; the Polaris
+                        // driver faults on it (see barriers::legacy_uav).
+                        if !crate::barriers::legacy() {
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             ..Default::default()
                         }]);
+                        }
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -7926,10 +7930,14 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                // Legacy fallback: no null-resource barrier; the Polaris
+                // driver faults on it (see barriers::legacy_uav).
+                if !crate::barriers::legacy() {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8109,10 +8117,14 @@ impl Host {
                 if !ahead {
                     // Later lists in this batch may read through a typed
                     // alias placed over the fed heap at another alignment.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    // Legacy fallback: no null-resource barrier; the Polaris
+                    // driver faults on it (see barriers::legacy_uav).
+                    if !crate::barriers::legacy() {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                         ..Default::default()
                     }]);
+                    }
                 }
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
@@ -8808,10 +8820,11 @@ impl Host {
                     // batch, emit an explicit global enhanced barrier so
                     // subsequent lists in the same batch observe the copies.
                     if crate::barriers::legacy() {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
+                        // No null-resource UAV barrier: the Polaris
+                        // driver faults on it inside ResourceBarrier
+                        // (see barriers::legacy_uav). The copies above
+                        // name their textures in the bracket barriers
+                        // around them, which order them in this list.
                     } else if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
                         let global = D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_COPY,
@@ -9382,15 +9395,19 @@ impl Host {
                         crate::cardzones::layer(list, false, NAME);
                     }
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // Legacy fallback: no null-resource barrier (see
+                    // barriers::legacy_uav).
+                    if !crate::barriers::legacy() {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -12944,10 +12961,14 @@ impl HostList {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            // Legacy fallback: no null-resource barrier; the Polaris
+            // driver faults on it (see barriers::legacy_uav).
+            if !crate::barriers::legacy() {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
+            }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
