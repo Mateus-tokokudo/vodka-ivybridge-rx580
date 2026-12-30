@@ -111,13 +111,31 @@ const CASES: usize = 5;
 /// A readback buffer of the layer's, mapped from its making to its
 /// release.
 struct Block {
-    buffer: ID3D12Resource,
+    /// The readback resource; `None` for a zero block of the layer's own
+    /// memory, made when the texture has no host copy to copy from (no
+    /// host device, or the host refused the texture): the title's readers
+    /// read zeros instead of the process stopping.
+    buffer: Option<ID3D12Resource>,
+    /// The zero block's memory, kept for the block's life; `data` points
+    /// into it. `None` for a mapped readback resource.
+    zero: Option<Box<[u8]>>,
     /// Where it is mapped.
     data: usize,
     size: u64,
 }
 
 impl Block {
+    /// A zeroed block of the layer's own memory, for a texture with no
+    /// host copy: nothing ever copies into it, so its readers see zeros
+    /// (flat water, no query hits) where the alternative was aborting.
+    fn zero(size: u64) -> Block {
+        let mut zero = vec![0u8; size.max(1) as usize].into_boxed_slice();
+        let data = zero.as_mut_ptr() as usize;
+        add(MADE, 1);
+        add(MADE_BYTES, size);
+        Block { buffer: None, zero: Some(zero), data, size }
+    }
+
     /// A buffer of `size` bytes in the readback heap, mapped, zeroed. A
     /// committed buffer of its own, not a piece of a heap of ours
     /// (`crate::host` `read_back_buffer`): a piece's memory outlives the
@@ -165,7 +183,7 @@ impl Block {
         }
         add(MADE, 1);
         add(MADE_BYTES, size);
-        Some(Block { buffer, data: data as usize, size })
+        Some(Block { buffer: Some(buffer), zero: None, data: data as usize, size })
     }
 }
 
@@ -176,13 +194,21 @@ impl Block {
 fn release(block: Block) {
     add(RELEASED, 1);
     add(RELEASED_BYTES, block.size);
-    crate::host::retire(block.buffer);
+    if let Some(buffer) = block.buffer {
+        crate::host::retire(buffer);
+    }
+    // A zero block's memory goes with it.
+    drop(block.zero);
 }
 
 /// A texture's buffer.
 pub(crate) struct Kept {
     case: Case,
-    buffer: ID3D12Resource,
+    /// `None` for a zero buffer (no host copy): never copied into.
+    buffer: Option<ID3D12Resource>,
+    /// The zero buffer's memory, when `buffer` is `None` (`data` points into it).
+    #[allow(dead_code)]
+    zero: Option<Box<[u8]>>,
     data: usize,
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
@@ -319,7 +345,20 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     // A host copy made before the ask may hold a write sent before it.
     let before = crate::resource::host_copy_made(this);
     let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
-        return Err("no host copy of the texture");
+        // No host copy: no host device at all (the adapter was refused,
+        // as a Polaris card was before the legacy barrier fallback), or
+        // the host refused this texture. The title's readers still need
+        // an address to read; a zero buffer of the console layout's size
+        // gives them flat zeros (still water, no query hits) instead of
+        // stopping the process, which is what this ask used to do.
+        once_by!(
+            case,
+            ?case,
+            ?desc,
+            "a texture the card writes and the CPU reads has no host copy: answered with a zero buffer, \
+             its readers see zeros until the texture is released (said once per case)"
+        );
+        return make_zero_kept(resource, case, &desc);
     };
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
@@ -383,6 +422,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
+        zero: block.zero,
         data: block.data,
         size: block.size,
         footprint,
@@ -398,7 +438,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             // Asked for on two threads at once: the first made stands.
             let data = other.data;
             drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+            release(Block { buffer: k.buffer.clone(), zero: None, data: k.data, size: k.size });
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
@@ -421,6 +461,46 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     Ok(data)
 }
 
+/// A zero buffer for a texture with no host copy (`make_kept`): sized by
+/// the console layout, so every texel a reader looks for at the console's
+/// pitch lies inside it. Never copied into; released with its texture.
+fn make_zero_kept(
+    resource: usize,
+    case: Case,
+    desc: &crate::resource::ResourceDesc,
+) -> Result<usize, &'static str> {
+    let size = crate::resource::texture_layout(desc).map_or(0, |t| t.size);
+    if size == 0 {
+        return Err("no host copy of the texture, and no console layout to size a zero buffer");
+    }
+    let block = Block::zero(size);
+    let k = Arc::new(Kept {
+        case,
+        buffer: None,
+        zero: block.zero,
+        data: block.data,
+        size: block.size,
+        footprint: Default::default(),
+        in_air: Mutex::default(),
+        ran_sent: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        checked: AtomicU64::new(0),
+    });
+    let data = k.data;
+    {
+        let mut kepts = kept_mut();
+        if let Some(other) = kepts.by_resource.get(&resource) {
+            return Ok(other.data);
+        }
+        kepts.by_resource.insert(resource, k.clone());
+        #[cfg(feature = "diagnostics")]
+        kepts.by_data.insert(data, k);
+    }
+    add(MADE_BY + case as usize, 1);
+    add(MADE_BYTES_BY + case as usize, size);
+    Ok(data)
+}
+
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
     if !kept().by_resource.contains_key(&resource) {
@@ -436,7 +516,7 @@ pub(crate) fn forget(resource: usize) {
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    release(Block { buffer: k.buffer.clone(), zero: None, data: k.data, size: k.size });
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -452,6 +532,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         for run in runs {
             for (resource, copy) in run.wrote() {
                 if let Some(k) = kepts.by_resource.get(&resource)
+                    && k.buffer.is_some()
                     && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
                 {
                     work.push((k.clone(), copy));
@@ -474,12 +555,13 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// source state (`super::behind`'s barriers).
 pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     for (k, copy) in work {
+        let Some(buffer) = &k.buffer else { continue };
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
             };
@@ -555,7 +637,24 @@ pub fn card_written(resource: usize) -> bool {
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
-    let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
+    let Some(copy) = crate::resource::host_copy(this) else {
+        // As in `make_kept`: no host copy is answered with a zero block
+        // of the item's size, not by stopping the process.
+        once!(
+            resource,
+            "a readback item's texture has no host copy: answered with a zero block (said once)"
+        );
+        let block = Block::zero(u64::from(size).max(u64::from(pitch)));
+        let data = block.data;
+        add(MADE_BY + Case::Item as usize, 1);
+        add(MADE_BYTES_BY + Case::Item as usize, block.size);
+        add(ITEMS, 1);
+        kept_mut().items.insert(
+            data,
+            ItemBlock { block, resource, subresource: 0, footprint: Default::default(), rows: 0 },
+        );
+        return Ok(data);
+    };
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
@@ -598,6 +697,10 @@ pub fn item_copy(list: usize, block: usize) -> bool {
         kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
+    };
+    let Some(buffer) = buffer else {
+        // A zero block: nothing to copy into it, its reader sees zeros.
+        return true;
     };
     if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
         add(ITEM_COPIES, 1);
