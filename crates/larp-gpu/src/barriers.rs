@@ -351,7 +351,7 @@ pub(crate) fn layout_state(layout: u32) -> u32 {
         // All read layouts canonicalize to one state, or the stateless
         // entry-by-entry translation diverges from the declared
         // StateBefore of the next entry.
-        LAYOUT_SHADER_RESOURCE => 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800,
+        LAYOUT_SHADER_RESOURCE => 0x40 | 0x80 | 0x800,
         LAYOUT_COPY_DEST => 0x400,
         LAYOUT_COPY_SOURCE => 0x800,
         LAYOUT_RESOLVE_DEST => 0x1000,
@@ -360,8 +360,14 @@ pub(crate) fn layout_state(layout: u32) -> u32 {
         LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             // GENERIC_READ without the states a compute list refuses is
             // handled by the caller; here the full read set.
-            0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800
+            0x40 | 0x80 | 0x800
         }
+        // Direct/compute queue layouts (18-29) spell the same states.
+        18 | 24 => 0,
+        20 | 26 => 0x8,
+        21 | 25 | 27 => 0x40 | 0x80 | 0x800,
+        22 | 28 => 0x800,
+        23 | 29 => 0x400,
         _ => 0,
     }
 }
@@ -374,7 +380,9 @@ fn legacy_global() -> D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: None }),
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+            pResource: std::mem::ManuallyDrop::new(None),
+        }),
         },
     }
 }
@@ -394,7 +402,9 @@ fn legacy_texture(t: &Texture) -> Vec<D3D12_RESOURCE_BARRIER> {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: resource }),
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+            pResource: std::mem::ManuallyDrop::new(resource),
+        }),
         },
     };
     if before == after {
