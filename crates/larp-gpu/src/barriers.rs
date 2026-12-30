@@ -348,7 +348,10 @@ pub(crate) fn layout_state(layout: u32) -> u32 {
         LAYOUT_UNORDERED_ACCESS => 0x8,
         LAYOUT_DEPTH_STENCIL_WRITE => 0x10,
         LAYOUT_DEPTH_STENCIL_READ => 0x20,
-        LAYOUT_SHADER_RESOURCE => 0x40 | 0x80,
+        // All read layouts canonicalize to one state, or the stateless
+        // entry-by-entry translation diverges from the declared
+        // StateBefore of the next entry.
+        LAYOUT_SHADER_RESOURCE => 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800,
         LAYOUT_COPY_DEST => 0x400,
         LAYOUT_COPY_SOURCE => 0x800,
         LAYOUT_RESOLVE_DEST => 0x1000,
@@ -376,50 +379,72 @@ fn legacy_global() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-/// The legacy barriers standing for one texture barrier: a state transition
-/// when the layout changes state, a UAV barrier on the resource when it
-/// stays in unordered access (the ordering enhanced barriers would give),
-/// and nothing for a read-to-read entry in the same state.
-fn legacy_texture(t: &Texture) -> Option<D3D12_RESOURCE_BARRIER> {
+/// The legacy barriers standing for one texture barrier: state transitions
+/// when the layout changes state (one per subresource of a range, expanded
+/// through the resource's own description), a UAV barrier on the resource
+/// when it stays in a writing state/access (the ordering enhanced barriers
+/// would give), and nothing for a read-to-read entry in the same state.
+fn legacy_texture(t: &Texture) -> Vec<D3D12_RESOURCE_BARRIER> {
     let before = layout_state(t.layout[0]);
     let after = layout_state(t.layout[1]);
     // SAFETY: `t.resource` is borrowed from the caller, who holds the
-    // texture until the list is submitted; the barrier never releases it.
+    // texture until the list is submitted; barriers never release it.
     let resource: Option<ID3D12Resource> = unsafe { std::mem::transmute_copy(&t.resource) };
-    if before == after {
-        if after == 0x8 {
-            return Some(D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: resource }),
-                },
-            });
-        }
-        return None;
-    }
-    // A single flattened subresource names itself; a range (or the whole
-    // texture) transitions every subresource, which over-transitions when
-    // only some were in `before` — the debug layer may complain, the
-    // hardware takes it, and the alternative (dropping the barrier) loses
-    // the ordering entirely.
-    let sub = if t.sub[1] == 0 && t.sub[0] != u32::MAX {
-        t.sub[0]
-    } else {
-        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    let uav = |resource: Option<ID3D12Resource>| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: resource }),
+        },
     };
-    Some(D3D12_RESOURCE_BARRIER {
+    if before == after {
+        const WRITE: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_DEPTH_STENCIL_WRITE | ACCESS_COPY_DEST;
+        if after == 0x8 || t.access[0] & WRITE != 0 {
+            return vec![uav(resource)];
+        }
+        return Vec::new();
+    }
+    let transition = |sub: u32| D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: resource,
+                // SAFETY: borrowed, as above.
+                pResource: unsafe { std::mem::transmute_copy(&resource) },
                 Subresource: sub,
                 StateBefore: D3D12_RESOURCE_STATES(before as i32),
                 StateAfter: D3D12_RESOURCE_STATES(after as i32),
             }),
         },
-    })
+    };
+    if t.sub[1] == 0 {
+        // Whole texture (u32::MAX) or one flattened subresource.
+        return vec![transition(t.sub[0])];
+    }
+    // A range: expand through the texture's shape. Without it, fall back
+    // to every subresource (over-transition; see module notes).
+    let Some(res) = &resource else {
+        return vec![transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)];
+    };
+    // SAFETY: a live resource borrowed from the caller.
+    let desc = unsafe { res.GetDesc() };
+    let mips = desc.MipLevels.max(1) as u32;
+    let slices = desc.DepthOrArraySize.max(1) as u32;
+    let planes = if desc.Format.0 == 0 { 1 } else { 1 };
+    let mut out = Vec::new();
+    for plane in t.sub[4]..t.sub[4].saturating_add(t.sub[5].max(1)) {
+        for slice in t.sub[2]..t.sub[2].saturating_add(t.sub[3].max(1)) {
+            for mip in t.sub[0]..t.sub[0].saturating_add(t.sub[1].max(1)) {
+                if mip < mips && slice < slices && plane < planes.max(1) {
+                    out.push(transition(plane * mips * slices + slice * mips + mip));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+    }
+    out
 }
 
 /// [`record`] in legacy mode: globals and textures as `ResourceBarrier`s on
@@ -430,7 +455,7 @@ fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures:
     if !globals.is_empty() {
         barriers.push(legacy_global());
     }
-    barriers.extend(textures.iter().filter_map(legacy_texture));
+    barriers.extend(textures.iter().flat_map(legacy_texture));
     if !barriers.is_empty() {
         // SAFETY: an open list; the barriers borrow textures the caller
         // holds until submission, and outlive the call.

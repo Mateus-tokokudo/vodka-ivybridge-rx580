@@ -8785,7 +8785,12 @@ impl Host {
                     // the submit boundary synced those writes; in a coalesced
                     // batch, emit an explicit global enhanced barrier so
                     // subsequent lists in the same batch observe the copies.
-                    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+                    if crate::barriers::legacy() {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }]);
+                    } else if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
                         let global = D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_COPY,
                             SyncAfter: D3D12_BARRIER_SYNC_ALL,
