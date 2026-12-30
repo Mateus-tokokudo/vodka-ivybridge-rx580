@@ -1,0 +1,48 @@
+name: Build Windows IvyBridge (RX580 profile)
+
+# Baseado no release-ivybridge.yml existente, mas so artifact (sem release)
+# e incluindo a pasta rx580-ivybridge no pacote.
+# MOVER para .github/workflows/ para rodar.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, rx580-victory-impl]
+    paths-ignore: ['**.md']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Python tests (preflight)
+        shell: pwsh
+        run: python -m unittest discover -s rx580-ivybridge/tests
+      - name: Build the portable package
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Add RX580 profile folder and hash
+        run: |
+          Copy-Item -Recurse rx580-ivybridge dist\rx580-ivybridge
+          $hash = (Get-FileHash -Algorithm SHA256 dist\vodka-win64.zip).Hash.ToLowerInvariant()
+          "$hash  vodka-win64.zip" | Set-Content -Encoding ascii dist\SHA256-rx580.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-ivybridge-rx580-win64
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256-rx580.txt
+            dist/rx580-ivybridge
