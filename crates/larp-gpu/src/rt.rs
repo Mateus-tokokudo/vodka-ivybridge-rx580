@@ -4284,8 +4284,10 @@ fn give_sizes(
             copied = true;
         }
     }
-    if copied {
+    if copied && !crate::barriers::legacy() {
         // Preserve the ordering after GPU copies into title memory.
+        // Legacy fallback: no null-resource barrier; the Polaris
+        // driver faults on it (see barriers::legacy_uav).
         // SAFETY: an open list.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
     }
@@ -4521,7 +4523,9 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
 /// specific resource is known.
 fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
     let barriers = scoped_uav_barriers(resources);
-    if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
+    // Legacy fallback: no null-resource global barrier (see
+    // barriers::legacy_uav); scoped barriers only.
+    if barriers.is_empty() && !crate::barriers::legacy() { vec![uav_barrier()] } else { barriers }
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap
@@ -4534,7 +4538,8 @@ fn build_barriers(
     title_scratch: bool,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
     if title_scratch {
-        return vec![uav_barrier()];
+        // Legacy fallback: no null-resource global barrier.
+        return if crate::barriers::legacy() { Vec::new() } else { vec![uav_barrier()] };
     }
     uav_barriers_or_global(resources.iter().chain(scratch))
 }
